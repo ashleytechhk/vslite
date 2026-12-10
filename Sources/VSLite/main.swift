@@ -45,7 +45,7 @@ final class PanelTitleBar: NSView {
     }
 }
 
-enum PaneKind: String { case terminal = "Terminal", browser = "Browser", finder = "Finder" }
+enum PaneKind: String { case terminal = "Terminal", browser = "Browser", finder = "Finder", agent = "Agent" }
 
 final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
     let heading = NSStackView()
@@ -58,6 +58,8 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
     var urlObservation: NSKeyValueObservation?
     let kind: PaneKind
     var files: FilePanel?
+    var agent: AgentPanel?
+    private var lastTerminate = Date.distantPast
     init(_ kind: PaneKind) {
         self.kind = kind
         super.init(frame: .zero)
@@ -65,10 +67,12 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
         label.font = .systemFont(ofSize: 13, weight: .semibold)
         heading.alignment = .centerY
         heading.spacing = 8
-        heading.addArrangedSubview(NSImageView(image: NSImage(systemSymbolName: kind == .browser ? "globe" : (kind == .finder ? "folder" : "terminal"), accessibilityDescription: nil)!))
+        heading.addArrangedSubview(NSImageView(image: NSImage(systemSymbolName: { switch kind { case .browser: return "globe"; case .finder: return "folder"; case .agent: return "bubble.left.and.bubble.right"; case .terminal: return "terminal" } }(), accessibilityDescription: nil)!))
         heading.addArrangedSubview(label)
         if kind == .browser {
-            let view = WKWebView()
+            let config = WKWebViewConfiguration()
+            config.mediaTypesRequiringUserActionForPlayback = []
+            let view = WKWebView(frame: .zero, configuration: config)
             browser = view
             view.navigationDelegate = self
             addSubview(view)
@@ -82,10 +86,15 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
             address = field
             heading.addArrangedSubview(icon("chevron.backward", "Back", self, #selector(back)))
             heading.addArrangedSubview(field)
-            heading.addArrangedSubview(icon("arrow.clockwise", "Reload", self, #selector(reload)))
+            heading.addArrangedSubview(icon("arrow.clockwise", "Reload (⌘R)", self, #selector(reload)))
             urlObservation = view.observe(\.url, options: [.new]) { [weak self] web, _ in
                 self?.address?.stringValue = web.url?.absoluteString ?? ""
             }
+        } else if kind == .agent {
+            let view = AgentPanel()
+            agent = view
+            addSubview(view)
+            heading.addArrangedSubview(NSView())
         } else if kind == .finder {
             let view = FilePanel(frame: .zero)
             files = view
@@ -118,6 +127,7 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
         terminal?.frame = rect
         browser?.frame = rect
         files?.frame = rect
+        agent?.frame = rect
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -132,12 +142,17 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
         guard !toolbar.dragging, let window else { return }
         let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         let depth: CGFloat = toolbar.isHidden ? 8 : 40
-        let hovered = window.isKeyWindow && visibleRect.contains(point) && point.y < depth
+        let hoverStrip = NSRect(x: 0, y: 0, width: bounds.width, height: min(depth, bounds.height))
+        let hovered = window.isKeyWindow && visibleRect.intersection(hoverStrip).contains(point)
         toolbar.isHidden = !hovered && address?.currentEditor() == nil
     }
     override func mouseEntered(with event: NSEvent) { updateToolbar() }
     override func mouseMoved(with event: NSEvent) { updateToolbar() }
-    override func mouseExited(with event: NSEvent) { updateToolbar() }
+    override func mouseExited(with event: NSEvent) {
+        if !toolbar.dragging && address?.currentEditor() == nil {
+            toolbar.isHidden = true
+        }
+    }
     func controlTextDidEndEditing(_ obj: Notification) {
         DispatchQueue.main.async { [weak self] in self?.updateToolbar() }
     }
@@ -151,9 +166,11 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
         terminal?.font = .monospacedSystemFont(ofSize: 13 * scale, weight: .regular)
         browser?.pageZoom = scale
         files?.zoom(scale)
+        agent?.zoom(CGFloat(scale))
     }
     func focusContent() {
         if let files { files.focus(); return }
+        if let agent { agent.focus(); return }
         if let terminal { window?.makeFirstResponder(terminal) }
         else if let browser {
             if browser.url == nil && !browser.isLoading {
@@ -172,7 +189,7 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
             String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
         }
     }
-    func start(directory: String? = nil, address restoredURL: URL? = nil) {
+    func start(directory: String? = nil, address restoredURL: URL? = nil, agentId: String? = nil) {
         if let terminal {
             let shell = ProcessInfo.processInfo.environment["SHELL"] ?? String(cString: getpwuid(getuid()).pointee.pw_shell)
             var environment = ProcessInfo.processInfo.environment
@@ -191,6 +208,9 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
                                   environment: environment.map { "\($0.key)=\($0.value)" },
                                   currentDirectory: startDirectory)
             window?.makeFirstResponder(terminal)
+        } else if let agent {
+            agent.start(agentId: agentId)
+            agent.focus()
         } else if let files {
             files.show(URL(fileURLWithPath: directory ?? NSHomeDirectory(), isDirectory: true))
             files.focus()
@@ -209,11 +229,16 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
             if pid > 0 { _ = kill(pid, SIGHUP) }
             terminal.terminate()
         }
+        agent?.stop()
+        urlObservation?.invalidate()
+        urlObservation = nil
+        browser?.navigationDelegate = nil
         browser?.stopLoading()
+        browser?.loadHTMLString("", baseURL: nil)
     }
     @objc func closePane() { onClose?() }
     @objc func back() { browser?.goBack() }
-    @objc func reload() { browser?.reload() }
+    @objc func reload() { browser?.reload(); agent?.reconnect() }
     @objc func navigate() {
         guard var text = address?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
         if !text.contains("://") {
@@ -227,6 +252,11 @@ final class Pane: FlippedView, WKNavigationDelegate, NSTextFieldDelegate {
         focusContent()
         browser?.load(URLRequest(url: url))
         updateToolbar()
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard Date().timeIntervalSince(lastTerminate) > 5 else { return }
+        lastTerminate = Date()
+        webView.reload()
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard (error as NSError).code != NSURLErrorCancelled, let window else { return }
@@ -374,6 +404,12 @@ final class Workspace: FlippedView {
     func split(_ axis: SplitAxis) {
         add(focused?.kind ?? .terminal, axis: axis)
     }
+
+    @objc func splitEven() {
+        guard let pane = focused, let group = leaves[ObjectIdentifier(pane)]?.parent else { return }
+        group.equalizeChildren()
+        group.arrange(in: group.frame)
+    }
     func add(_ kind: PaneKind, axis: SplitAxis? = nil) {
         let anchor = focused.flatMap { leaves[ObjectIdentifier($0)] }
         let node = makeLeaf(kind)
@@ -414,37 +450,39 @@ final class Workspace: FlippedView {
         let customLayout: Bool
     }
     private indirect enum SavedNode: Codable {
-        case pane(browser: Bool, finder: Bool?, directory: String?, url: URL?, zoom: Int, active: Bool)
+        case pane(browser: Bool, finder: Bool?, agent: Bool?, agentId: String?, directory: String?, url: URL?, zoom: Int, active: Bool)
         case group(axis: SplitAxis, weights: [CGFloat], children: [SavedNode])
     }
     private let sessionKey = "WorkspaceSession.v1"
 
-    func saveSession() {
+    func encodeState() -> Data? {
         let active = focused
         func capture(_ node: LayoutNode) -> SavedNode {
             if let pane = node.pane {
-                return .pane(browser: pane.kind == .browser, finder: pane.kind == .finder ? true : nil, directory: pane.kind == .browser ? nil : pane.currentDirectory,
+                return .pane(browser: pane.kind == .browser, finder: pane.kind == .finder ? true : nil, agent: pane.kind == .agent ? true : nil, agentId: pane.agent?.agentId, directory: pane.kind == .browser ? nil : pane.currentDirectory,
                              url: pane.lastAddress, zoom: pane.zoomLevel, active: pane === active)
             }
             return .group(axis: node.axis, weights: node.children.map(\.weight), children: node.children.map(capture))
         }
-        let state = SavedWorkspace(root: root.map(capture), customLayout: customLayout)
-        if let data = try? JSONEncoder().encode(state) { UserDefaults.standard.set(data, forKey: sessionKey) }
+        return try? JSONEncoder().encode(SavedWorkspace(root: root.map(capture), customLayout: customLayout))
     }
 
-    func restoreSession() -> Bool {
-        guard let data = UserDefaults.standard.data(forKey: sessionKey),
-              let state = try? JSONDecoder().decode(SavedWorkspace.self, from: data) else { return false }
+    func saveSession() {
+        if let data = encodeState() { UserDefaults.standard.set(data, forKey: sessionKey) }
+    }
+
+    func restore(from data: Data) -> Bool {
+        guard let state = try? JSONDecoder().decode(SavedWorkspace.self, from: data) else { return false }
         var launches: [() -> Void] = []
         var active: Pane?
         func build(_ saved: SavedNode) -> LayoutNode {
             switch saved {
-            case let .pane(browser, finder, directory, url, zoom, selected):
-                let node = makeLeaf(finder == true ? .finder : (browser ? .browser : .terminal))
+            case let .pane(browser, finder, agentFlag, savedAgent, directory, url, zoom, selected):
+                let node = makeLeaf(agentFlag == true ? .agent : (finder == true ? .finder : (browser ? .browser : .terminal)))
                 if let pane = node.pane {
                     if selected { active = pane }
                     launches.append {
-                        pane.start(directory: directory, address: url)
+                        pane.start(directory: directory, address: url, agentId: savedAgent)
                         pane.zoom(by: zoom)
                     }
                 }
@@ -467,6 +505,11 @@ final class Workspace: FlippedView {
             pane.focusContent()
         }
         return true
+    }
+
+    func restoreSession() -> Bool {
+        guard let data = UserDefaults.standard.data(forKey: sessionKey) else { return false }
+        return restore(from: data)
     }
     private func appendDefault(_ node: LayoutNode) {
         guard let root, panes.count > 1,
@@ -546,6 +589,7 @@ final class WorkspaceWindow: NSWindow {
               }) else { return super.performKeyEquivalent(with: event) }
         switch event.charactersIgnoringModifiers {
         case "w" where modifiers == .command: pane.closePane()
+        case "r" where modifiers == .command && (pane.browser != nil || pane.agent != nil): pane.reload()
         case "=", "+": pane.zoom(by: 1)
         case "-": pane.zoom(by: -1)
         case "0": pane.zoom(by: 0)
@@ -555,14 +599,77 @@ final class WorkspaceWindow: NSWindow {
     }
 }
 
-final class App: NSObject, NSApplicationDelegate {
-    let workspace = Workspace(frame: .zero)
-    var window: NSWindow!
-    @objc func splitRight() { workspace.split(.horizontal) }
-    @objc func splitBelow() { workspace.split(.vertical) }
-    @objc func addTerminal() { workspace.add(.terminal) }
-    @objc func addFinder() { workspace.add(.finder) }
-    @objc func addBrowser() { workspace.add(.browser) }
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var windows: [WorkspaceWindow] = []
+    private var cascadePoint: NSPoint = .zero
+    private let sessionsKey = "WorkspaceSessions.v2"
+    private var savedOnLastClose = false
+    private var activeWorkspace: Workspace? {
+        (NSApp.keyWindow ?? NSApp.mainWindow ?? windows.first)?.contentView as? Workspace
+    }
+    @objc func splitRight() { activeWorkspace?.split(.horizontal) }
+    @objc func splitBelow() { activeWorkspace?.split(.vertical) }
+    @objc func splitEven() { activeWorkspace?.splitEven() }
+    @objc func addTerminal() { activeWorkspace?.add(.terminal) }
+    @objc func addFinder() { activeWorkspace?.add(.finder) }
+    @objc func addBrowser() { activeWorkspace?.add(.browser) }
+    @objc func addAgent() { activeWorkspace?.add(.agent) }
+    @objc func newWindow() { _ = openWindow() }
+
+    @discardableResult
+    private func openWindow(stateData: Data? = nil, frameString: String? = nil) -> WorkspaceWindow {
+        let workspace = Workspace(frame: .zero)
+        let win = WorkspaceWindow(contentRect: NSRect(x: 0,y: 0,width: 1180,height: 620), styleMask: [.titled,.closable,.miniaturizable,.resizable], backing: .buffered, defer: false)
+        win.title = "VSLite"
+        win.minSize = NSSize(width: 350,height: 240)
+        win.contentView = workspace
+        win.delegate = self
+        win.isReleasedWhenClosed = false
+        let picker = NSPopUpButton(frame: NSRect(x: 0,y: 0,width: 110,height: 26), pullsDown: true)
+        picker.addItems(withTitles: ["＋ Panel", "Terminal", "Browser", "Finder", "Agent"])
+        picker.item(at: 1)?.target = self
+        picker.item(at: 1)?.action = #selector(addTerminal)
+        picker.item(at: 2)?.target = self
+        picker.item(at: 2)?.action = #selector(addBrowser)
+        picker.item(at: 3)?.target = self
+        picker.item(at: 3)?.action = #selector(addFinder)
+        picker.item(at: 4)?.target = self
+        picker.item(at: 4)?.action = #selector(addAgent)
+        picker.menu?.addItem(.separator())
+        picker.menu?.addItem(withTitle: "Split Right", action: #selector(splitRight), keyEquivalent: "").target = self
+        picker.menu?.addItem(withTitle: "Split Below", action: #selector(splitBelow), keyEquivalent: "").target = self
+        picker.menu?.addItem(.separator())
+        picker.menu?.addItem(withTitle: "New Window", action: #selector(newWindow), keyEquivalent: "").target = self
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.view = picker
+        accessory.layoutAttribute = .right
+        win.addTitlebarAccessoryViewController(accessory)
+        if let frameString, !frameString.isEmpty {
+            win.setFrame(from: frameString)
+        } else if windows.isEmpty {
+            win.center()
+            cascadePoint = win.cascadeTopLeft(from: .zero)
+        } else {
+            cascadePoint = win.cascadeTopLeft(from: cascadePoint)
+        }
+        windows.append(win)
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if let stateData, workspace.restore(from: stateData) { } else { workspace.add(.terminal) }
+        return win
+    }
+
+    private func saveAllSessions() {
+        let items: [[String: Any]] = windows.compactMap { win in
+            guard let ws = win.contentView as? Workspace, let data = ws.encodeState() else { return nil }
+            return ["state": data, "frame": win.frameDescriptor]
+        }
+        UserDefaults.standard.set(items, forKey: sessionsKey)
+        if let first = items.first?["state"] as? Data {
+            UserDefaults.standard.set(first, forKey: "WorkspaceSession.v1")
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
         func submenu(_ name: String) -> NSMenu {
@@ -579,41 +686,46 @@ final class App: NSObject, NSApplicationDelegate {
         }
         panel.addItem(withTitle: "Split Right", action: #selector(splitRight), keyEquivalent: "").target = self
         panel.addItem(withTitle: "Split Below", action: #selector(splitBelow), keyEquivalent: "").target = self
+        panel.addItem(withTitle: "New Agent", action: #selector(addAgent), keyEquivalent: "n").target = self
         let finderItem = panel.addItem(withTitle: "New Finder", action: #selector(addFinder), keyEquivalent: "f")
         finderItem.keyEquivalentModifierMask = [.command, .shift]
         finderItem.target = self
         let edit = submenu("Edit")
-        for (name, action, key) in [("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
+        for (name, action, key) in [("Undo","undo:","z"),("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
             edit.addItem(withTitle: name, action: Selector(action), keyEquivalent: key)
         }
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        let windowMenu = submenu("Window")
+        let newWinItem = windowMenu.addItem(withTitle: "New Window", action: #selector(newWindow), keyEquivalent: "n")
+        newWinItem.keyEquivalentModifierMask = [.command, .shift]
+        newWinItem.target = self
+        windowMenu.addItem(withTitle: "Split Even", action: #selector(splitEven), keyEquivalent: "e").target = self
         NSApp.mainMenu = menu
-        window = WorkspaceWindow(contentRect: NSRect(x: 0,y: 0,width: 1180,height: 620), styleMask: [.titled,.closable,.miniaturizable,.resizable], backing: .buffered, defer: false)
-        window.title = "VSLite"
-        window.minSize = NSSize(width: 350,height: 240)
-        window.contentView = workspace
-        let picker = NSPopUpButton(frame: NSRect(x: 0,y: 0,width: 110,height: 26), pullsDown: true)
-        picker.addItems(withTitles: ["＋ Panel", "Terminal", "Browser", "Finder"])
-        picker.item(at: 1)?.target = self
-        picker.item(at: 1)?.action = #selector(addTerminal)
-        picker.item(at: 2)?.target = self
-        picker.item(at: 2)?.action = #selector(addBrowser)
-        picker.item(at: 3)?.target = self
-        picker.item(at: 3)?.action = #selector(addFinder)
-        picker.menu?.addItem(.separator())
-        picker.menu?.addItem(withTitle: "Split Right", action: #selector(splitRight), keyEquivalent: "").target = self
-        picker.menu?.addItem(withTitle: "Split Below", action: #selector(splitBelow), keyEquivalent: "").target = self
-        let accessory = NSTitlebarAccessoryViewController()
-        accessory.view = picker
-        accessory.layoutAttribute = .right
-        window.addTitlebarAccessoryViewController(accessory)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        if !workspace.restoreSession() { addTerminal() }
+        NSApp.windowsMenu = windowMenu
+        if let saved = UserDefaults.standard.array(forKey: sessionsKey) as? [[String: Any]], !saved.isEmpty {
+            for entry in saved {
+                _ = openWindow(stateData: entry["state"] as? Data, frameString: entry["frame"] as? String)
+            }
+        } else if let legacy = UserDefaults.standard.data(forKey: "WorkspaceSession.v1") {
+            _ = openWindow(stateData: legacy)
+        } else {
+            _ = openWindow()
+        }
+    }
+    func windowWillClose(_ notification: Notification) {
+        guard let win = notification.object as? WorkspaceWindow else { return }
+        if windows.count == 1 {
+            saveAllSessions()
+            savedOnLastClose = true
+        }
+        (win.contentView as? Workspace)?.panes.forEach { $0.stop() }
+        windows.removeAll { $0 === win }
+        if !savedOnLastClose { saveAllSessions() }
     }
     func applicationWillTerminate(_ notification: Notification) {
-        workspace.saveSession()
-        workspace.panes.forEach { $0.stop() }
+        if !savedOnLastClose && !windows.isEmpty { saveAllSessions() }
+        windows.forEach { ($0.contentView as? Workspace)?.panes.forEach { $0.stop() } }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

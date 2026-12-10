@@ -43,7 +43,7 @@ final class LayoutNode {
         new.parent = self
     }
 
-    private func equalizeChildren() {
+    func equalizeChildren() {
         for child in children { child.weight = 1 }
     }
 
